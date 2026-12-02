@@ -5,6 +5,7 @@ extension DownloadStore {
     @discardableResult
     func refreshTasks(reportErrors: Bool = true) async -> Error? {
         let sessionID = engineSessionID
+        let archiveRevision = historyQueryRevision
         guard !Task.isCancelled, !isShuttingDown, taskMutationDepth == 0 else { return nil }
         fullRefreshesInFlight += 1
         defer {
@@ -40,7 +41,11 @@ extension DownloadStore {
             let (polledTasks, stat) = try await (taskSnapshot, globalStat)
             guard !Task.isCancelled, engineSessionID == sessionID, engineController.isRunning,
                   revision == taskRevision, sequence == refreshSequence else { return nil }
-            let archivedTorrentIDs = Set(tasks.filter { $0.isTorrentLike && $0.status == .completed }.map(\.id))
+            let incomingIDs = Set(polledTasks.map(\.id))
+            let restored = try historyStore?.load(ids: incomingIDs.subtracting(tasks.map(\.id))) ?? []
+            hiddenTaskIDs = try historyStore?.deletedIDs(matching: incomingIDs) ?? hiddenTaskIDs.intersection(incomingIDs)
+            let existingTasks = tasks + restored
+            let archivedTorrentIDs = Set(existingTasks.filter { $0.isTorrentLike && $0.status == .completed }.map(\.id))
             let visibleSnapshot = polledTasks.map { task in
                 var task = task
                 if archivedTorrentIDs.contains(task.id), task.isTorrentLike {
@@ -52,7 +57,7 @@ extension DownloadStore {
                 return task
             }
             let previousTasks = tasks
-            var merged = DownloadHistoryStore.merge(visibleSnapshot, existing: tasks, hidden: hiddenTaskIDs)
+            var merged = DownloadHistoryStore.merge(visibleSnapshot, existing: existingTasks, hidden: hiddenTaskIDs)
             let fileIssues = await TorrentFileSafety.issues(in: merged.filter {
                 $0.isTorrentLike && $0.isAvailableInEngine && $0.removalAction == .removeActiveDownload
             }, previous: previousTasks)
@@ -66,9 +71,10 @@ extension DownloadStore {
                     scheduleRequests.removeValue(forKey: merged[index].id)
                 }
             }
+            engineTaskIDs = incomingIDs.subtracting(hiddenTaskIDs)
             tasks = merged
             // Save the safety hold before RPC: reconnect/restart must not lose it if pausing fails.
-            var historySaved = persistTaskHistory()
+            var historySaved = persistTaskHistory(refreshArchive: archiveRevision != historyQueryRevision)
             connectionIssue = nil
             updateRuntime(lastError: nil)
             var sessionChanged = false
@@ -139,7 +145,10 @@ extension DownloadStore {
             transferRefreshDeferred = true
             return nil
         }
-        guard engineController.isRunning else { return nil }
+        guard engineController.isRunning else {
+            if engineController.terminationStatus != nil { return await refreshTasks(reportErrors: false) }
+            return nil
+        }
         let needsFullSnapshot = lastFullRefresh.map {
             $0.duration(to: .now) >= DownloadRefreshPolicy.reconciliationInterval
         } ?? true
@@ -191,11 +200,14 @@ extension DownloadStore {
     }
 
     @discardableResult
-    func persistTaskHistory() -> Bool {
+    func persistTaskHistory(refreshArchive: Bool = false) -> Bool {
         guard let historyStore else { return false }
+        let retryHistoryLoad = historyIssue != nil
         do {
             try historyStore.save(tasks)
             historyIssue = nil
+            let workingIDs = engineTaskIDs.union(tasks.filter(\.isAvailableInEngine).map(\.id)).subtracting(hiddenTaskIDs)
+            if refreshArchive || retryHistoryLoad || workingIDs != historyExcludedIDs { reloadHistoryPage() }
             return true
         } catch {
             historyIssue = String(localized: "Download history could not be saved. \(DownloadPrivacy.redact(error.localizedDescription))")

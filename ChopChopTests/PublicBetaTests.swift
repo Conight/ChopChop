@@ -127,17 +127,19 @@ final class PublicBetaTests: XCTestCase {
             XCTAssertFalse(try migrated.loadAppPreferences().keepRunningAfterClose)
             XCTAssertEqual(try migrated.loadAppPreferences().menuBarDisplayMode, .iconOnly)
             let history = try migrated.makeHistoryStore()
-            let tasks = try history.load()
+            let tasks = try history.loadPage().tasks
             XCTAssertEqual(tasks.count, 1)
             XCTAssertEqual(tasks[0].id, "original-gid")
             XCTAssertEqual(tasks[0].addedAt, date)
             XCTAssertEqual(tasks[0].completedLength, 40)
             XCTAssertEqual(tasks[0].status, .paused)
-            XCTAssertEqual(history.deletedIDs, ["removed-gid"])
+            XCTAssertEqual(try history.loadPage(query: "ORIGINAL-GID").tasks.first?.id, "original-gid")
+            XCTAssertEqual(try history.counts(excluding: [])[.waiting], 1)
+            XCTAssertEqual(try history.deletedIDs, ["removed-gid"])
             try history.save(tasks)
         }
         let reopened = try PersistentSettingsStore(storeURL: url)
-        XCTAssertEqual(try reopened.makeHistoryStore().load().first?.addedAt, date)
+        XCTAssertEqual(try reopened.makeHistoryStore().loadPage().tasks.first?.addedAt, date)
         XCTAssertEqual(try reopened.makeHistoryStore().deletedIDs, ["removed-gid"])
     }
 

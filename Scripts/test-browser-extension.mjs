@@ -210,3 +210,23 @@ test('reordering an uncertain batch does not create a second submission', async 
     assert.equal(writes, 1);
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch; }
 });
+
+test('a failed receipt lookup does not block the next handoff after reconnecting', async () => {
+  const {handoff, recentReceipts} = await import('../BrowserExtension/handoff.js');
+  const oldChrome = globalThis.chrome, oldFetch = globalThis.fetch;
+  globalThis.chrome = {storage: {local: {
+    get: async () => ({pairing: `29101:${token}`, receipts: []}),
+    set: async () => {}
+  }}};
+  try {
+    globalThis.fetch = async () => { throw new Error('offline'); };
+    await assert.rejects(recentReceipts(), {code: 'unavailable'});
+    let writes = 0;
+    globalThis.fetch = capableFetch(async (url, options) => {
+      writes++;
+      return {status: 202, json: async () => ({requestID: JSON.parse(options.body).requestID, state: 'pending', tasks: []})};
+    });
+    assert.equal((await handoff(['https://example.com/recovered'])).state, 'pending');
+    assert.equal(writes, 1);
+  } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch; }
+});

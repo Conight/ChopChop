@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		52DFA749445D568DB99278C2 /* DownloadStoreHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6106750C656ADB8121345E72 /* DownloadStoreHistory.swift */; };
         A62000000000000000000001 /* MenuBarStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = A62000000000000000000002; };
         A61000000000000000000001 /* UITestScenario.swift in App Sources */ = {isa = PBXBuildFile; fileRef = A61000000000000000000003; };
         A61000000000000000000002 /* UITestScenario.swift in UI Sources */ = {isa = PBXBuildFile; fileRef = A61000000000000000000003; };
@@ -165,6 +166,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		6106750C656ADB8121345E72 /* DownloadStoreHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadStoreHistory.swift; sourceTree = "<group>"; };
         A62000000000000000000002 /* MenuBarStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarStatus.swift; sourceTree = "<group>"; };
         A61000000000000000000003 /* UITestScenario.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Configuration/UITestScenario.swift; sourceTree = SOURCE_ROOT; };
 		C10F8C62D1CB5E46FD25D789 /* DownloadStoreSubmission.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadStoreSubmission.swift; sourceTree = "<group>"; };
@@ -361,6 +363,7 @@
 		59DBECA12FCFE0DA005075E1 /* ChopChop */ = {
 			isa = PBXGroup;
 			children = (
+				6106750C656ADB8121345E72 /* DownloadStoreHistory.swift */,
 				C10F8C62D1CB5E46FD25D789 /* DownloadStoreSubmission.swift */,
 				3369CFFCAD77CB6FF3BBD0BF /* TrackerDiagnosticsView.swift */,
 				CB6A002E9C602575C62CE98A /* TrackerDiagnostics.swift */,
@@ -653,6 +656,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				52DFA749445D568DB99278C2 /* DownloadStoreHistory.swift in Sources */,
                 A62000000000000000000001 /* MenuBarStatus.swift in Sources */,
                 A61000000000000000000001 /* UITestScenario.swift in App Sources */,
 				00E800FFE2E0C8C4D1BAFDC5 /* DownloadStoreSubmission.swift in Sources */,

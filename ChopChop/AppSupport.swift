@@ -26,9 +26,16 @@ nonisolated struct DiagnosticReport: Encodable, Sendable {
         let known = ["BitTorrent", "SFTP", "Metalink", "ED2K"]
         capabilities = known.filter { name in store.engineCapabilities?.enabledFeatures.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) == true }
             + (store.engineCapabilities?.supportsMedia == true ? ["Media"] : [])
-        taskCounts = Dictionary(uniqueKeysWithValues: DownloadStatus.allCases.map { status in
-            (status.rawValue.lowercased(), store.tasks.filter { $0.status == status }.count)
+        let loaded = Dictionary(uniqueKeysWithValues: DownloadStatus.allCases.map { status in
+            (status, store.tasks.filter { $0.status == status }.count)
         })
+        if let archived = try? store.historyStore?.statusCounts(excluding: Set(store.tasks.map(\.id))) {
+            taskCounts = Dictionary(uniqueKeysWithValues: DownloadStatus.allCases.map {
+                ($0.rawValue.lowercased(), (loaded[$0] ?? 0) + (archived[$0] ?? 0))
+            })
+        } else {
+            taskCounts = Dictionary(uniqueKeysWithValues: loaded.map { ($0.key.rawValue.lowercased(), $0.value) })
+        }
         var problems: [Issue] = []
         if case .failed = store.runtime.phase { problems.append(.engineFailed) }
         if store.connectionIssue != nil { problems.append(.engineDisconnected) }

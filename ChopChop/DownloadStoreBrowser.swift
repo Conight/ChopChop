@@ -9,8 +9,7 @@ extension DownloadStore {
         browserCapture.onSubmission = { [weak self] submission in self?.importBrowserSubmission(submission) }
         browserCapture.onReadTasks = { [weak self] ids in
             guard let self else { return [] }
-            return ids.compactMap { id in
-                guard let task = self.tasks.first(where: { $0.id == id }) else { return nil }
+            return self.tasksForIDs(ids).map { task in
                 return ["id": task.id, "name": DownloadPrivacy.redact(task.name), "status": task.status.rawValue,
                         "completed": task.completedLength, "total": task.totalLength,
                         "speed": task.isAvailableInEngine ? task.downloadSpeed : 0,
@@ -19,9 +18,7 @@ extension DownloadStore {
         }
         browserCapture.onRevealTasks = { [weak self] ids in
             guard let self else { return }
-            self.searchQuery = ""
-            self.selectedDestination = .all
-            self.selectedTaskIDs = Set(ids).intersection(Set(self.tasks.map(\.id)))
+            self.revealTaskIDs(ids)
             self.downloadWindowRequests.send()
         }
     }
@@ -64,16 +61,16 @@ extension DownloadStore {
     }
 
     func noteUncertainBrowserSubmission(_ error: Error, requestID: UUID?) {
-        guard let id = requestID else { return }
-        let uncertain: Bool
-        if error is URLError || error is CancellationError { uncertain = true }
-        else if let error = error as? RPCError {
-            switch error {
-            case .nonHTTPResponse, .unexpectedHTTPStatus, .invalidResponseBody, .missingResult: uncertain = true
-            case .invalidPort, .serverError, .tokenMissing: uncertain = false
-            }
-        } else { uncertain = false }
-        if uncertain { browserCapture.receiptStore.update(id) { $0.state = .unknown } }
+        guard DownloadSubmissionOutcome.isUncertain(error) else { return }
+        if let id = requestID { browserCapture.receiptStore.update(id) { $0.state = .unknown } }
+    }
+
+    func noteUnknownInspection(_ error: Error, draft: AddDownloadDraft) {
+        if let id = draft.browserRequestID { noteUncertainBrowserSubmission(error, requestID: id) }
+        else if addDraft.resourceLines == draft.resourceLines, DownloadSubmissionOutcome.isUncertain(error) {
+            addDraft.pendingCreation = .review
+            addDraftNotice = String(localized: "The previous submission result is unknown. Check Downloads before creating another task.")
+        }
     }
 
     func finishBrowserPart() {

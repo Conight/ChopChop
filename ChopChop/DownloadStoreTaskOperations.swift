@@ -223,7 +223,7 @@ extension DownloadStore {
         if !engineController.isRunning {
             do {
                 if includingFiles {
-                    try trashFilesAfterRemoval(task, engineTaskRemoved: false)
+                    try await trashFilesAfterRemoval(task, engineTaskRemoved: false)
                 }
                 try hideHistory([task.id])
             } catch { postError(error, title: String(localized: "Remove Failed")) }
@@ -231,7 +231,7 @@ extension DownloadStore {
         }
         await performTaskMutation(alertTitle: String(localized: "Remove Failed")) { client in
             let removed = try await DownloadTaskRPCOperations.remove(task, using: client, captureFiles: includingFiles)
-            if includingFiles { try trashFilesAfterRemoval(removed, engineTaskRemoved: true) }
+            if includingFiles { try await trashFilesAfterRemoval(removed, engineTaskRemoved: true) }
             try hideHistory([task.id])
         }
     }
@@ -270,8 +270,9 @@ extension DownloadStore {
 
     func purgeCompletedRecords() async {
         guard !isUpdatingEngine else { return }
-        let ids = Set(tasks.filter { $0.removalAction == .removeDownloadResult }.map(\.id))
         do {
+            try historyStore?.hideFinishedRecords()
+            let ids = Set(tasks.filter { $0.removalAction == .removeDownloadResult }.map(\.id))
             try hideHistory(ids)
             if engineController.isRunning { _ = await refreshTasks(reportErrors: false) }
             postActivity(String(localized: "Cleared finished records. Downloaded files were kept."))
@@ -282,10 +283,13 @@ extension DownloadStore {
         guard let historyStore else { throw CocoaError(.fileWriteUnknown) }
         try historyStore.hide(ids)
         armedScheduledTaskIDs.subtract(ids)
-        hiddenTaskIDs.formUnion(ids)
+        let workingIDs = engineTaskIDs.union(tasks.filter(\.isAvailableInEngine).map(\.id))
+        hiddenTaskIDs.formUnion(ids.intersection(workingIDs))
         taskRevision += 1
         tasks.removeAll { ids.contains($0.id) }
         selectedTaskIDs.subtract(ids)
+        engineTaskIDs.subtract(ids)
+        reloadHistoryPage()
     }
     func performTaskMutation(
         alertTitle: String,

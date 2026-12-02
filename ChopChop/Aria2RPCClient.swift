@@ -41,8 +41,20 @@ nonisolated enum RPCError: LocalizedError, Sendable {
     }
 }
 
+nonisolated enum DownloadSubmissionOutcome {
+    static func isUncertain(_ error: Error) -> Bool {
+        if error is URLError || error is CancellationError { return true }
+        guard let rpc = error as? RPCError else { return false }
+        switch rpc {
+        case .nonHTTPResponse, .unexpectedHTTPStatus, .invalidResponseBody, .missingResult: return true
+        case .invalidPort, .serverError, .tokenMissing: return false
+        }
+    }
+}
+
 nonisolated struct PartialDownloadSubmissionError: LocalizedError, Sendable {
     var addedIDs: [String]
+    var uncertain = false
     var reason: String
     var errorDescription: String? {
         String(localized: "Added \(addedIDs.count) downloads. The remaining links are still in the editor. \(reason)")
@@ -180,7 +192,8 @@ nonisolated struct Aria2RPCClient: Sendable {
         _ draft: AddDownloadDraft,
         fallbackDirectory: String?,
         autoOrganize: Bool,
-        ed2kContext: ED2KDownloadContext? = nil
+        ed2kContext: ED2KDownloadContext? = nil,
+        reservedGIDs: [String] = []
     ) async throws -> [String] {
         guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RPCError.tokenMissing
@@ -190,7 +203,7 @@ nonisolated struct Aria2RPCClient: Sendable {
         if normalized.count > 1, normalized.contains(where: { resource in
             URL(string: resource)?.isFileURL == true || resource.hasPrefix("/")
         }) { throw DownloadDraftError.documentRequiresSingleResource }
-        let options = newTaskOptions(try ed2kAwareOptions(
+        var options = newTaskOptions(try ed2kAwareOptions(
             draft: draft,
             resources: normalized,
             fallbackDirectory: fallbackDirectory,
@@ -202,6 +215,7 @@ nonisolated struct Aria2RPCClient: Sendable {
             return try await call("aria2.addMetalink", params: [document.data.base64EncodedString(), options], as: [String].self)
         }
         if draft.treatLinesAsMirrors || normalized.count == 1 {
+            options["gid"] = reservedGIDs.first
             let gid: String = try await call("aria2.addUri", params: [resources, options], as: String.self)
             return [gid]
         }
@@ -210,19 +224,20 @@ nonisolated struct Aria2RPCClient: Sendable {
         for (index, uri) in normalized.enumerated() {
             var singleDraft = draft
             singleDraft.rawInput = uri
-            let singleOptions = newTaskOptions(try ed2kAwareOptions(
+            var singleOptions = newTaskOptions(try ed2kAwareOptions(
                 draft: singleDraft,
                 resources: [uri],
                 fallbackDirectory: fallbackDirectory,
                 autoOrganize: autoOrganize,
                 ed2kContext: ed2kContext
             ))
+            if reservedGIDs.indices.contains(index) { singleOptions["gid"] = reservedGIDs[index] }
             do {
                 let gid: String = try await call("aria2.addUri", params: [[resources[index]], singleOptions], as: String.self)
                 gids.append(gid)
             } catch {
                 guard !gids.isEmpty else { throw error }
-                throw PartialDownloadSubmissionError(addedIDs: gids, reason: DownloadPrivacy.redact(error.localizedDescription))
+                throw PartialDownloadSubmissionError(addedIDs: gids, uncertain: DownloadSubmissionOutcome.isUncertain(error), reason: DownloadPrivacy.redact(error.localizedDescription))
             }
         }
         return gids

@@ -130,14 +130,17 @@ final class DownloadNotificationCoordinator: ObservableObject {
     func observe(_ current: [DownloadTask], previous: [DownloadTask], history: DownloadHistoryStore?) async {
         let known = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let completed = current.filter(\.hasCompletedPayload)
-        let unobserved = completed.filter { history?.hasObservedCompletion($0.id) == false }
+        guard let history else { return }
+        let unobservedIDs: Set<String>
+        do { unobservedIDs = try history.unobservedCompletionIDs(in: Set(completed.map(\.id))) }
+        catch { status = String(localized: "Completion notifications are paused because history could not be saved."); return }
+        let unobserved = completed.filter { unobservedIDs.contains($0.id) }
         let deliverable = unobserved.filter { task in
             explicitlyAddedIDs.contains(task.id) || (hasBaseline && known[task.id]?.hasCompletedPayload == false)
         }.map { CompletedDownload(id: $0.id, name: $0.name) }
         hasBaseline = true
         explicitlyAddedIDs.subtract(completed.map(\.id))
         // Commit consumption before scheduling. Restart and repeated polling cannot notify twice.
-        guard let history else { return }
         do { try history.markCompletionsObserved(Set(unobserved.map(\.id))) }
         catch { status = String(localized: "Completion notifications are paused because history could not be saved."); return }
         guard isEnabled, !isForeground(), !deliverable.isEmpty else { return }

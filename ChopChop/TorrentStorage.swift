@@ -33,8 +33,8 @@ nonisolated enum TorrentStorage {
     }
 
     static func removeEmptyDirectory(_ path: String?) {
-        guard let path, let entries = try? FileManager.default.contentsOfDirectory(atPath: path), entries.isEmpty else { return }
-        try? FileManager.default.removeItem(atPath: path)
+        guard let path else { return }
+        _ = rmdir(path) // Atomic: a concurrent file creation makes rmdir fail.
     }
 
     static func readMetadata(_ url: URL) throws -> Data {
@@ -45,17 +45,17 @@ nonisolated enum TorrentStorage {
         return data
     }
 
+    @discardableResult
     @concurrent
     static func saveEngineCopy(taskID: String, infoHash: String, name: String, directory: URL, original: Data?,
-                               metadataURL: URL?, stateDirectory: URL) async throws {
+                               metadataURL: URL?, stateDirectory: URL) async throws -> URL? {
         let gid = taskID.lowercased()
         guard gid.count == 16, gid.allSatisfy({ $0.isHexDigit && $0.isASCII }) else { throw invalidMetadata }
         let hash = infoHash.lowercased()
         guard [40, 64].contains(hash.count), hash.allSatisfy({ $0.isHexDigit && $0.isASCII }) else { throw invalidMetadata }
         if let data = original ?? metadataURL.flatMap({ try? readMetadata($0) }) {
             let torrent = try metainfo(from: data, infoHash: hash, resume: false)
-            try saveCopy(torrent, in: directory, name: name)
-            return
+            return try writeCopy(torrent, in: directory, name: name).createdURL
         }
         // aria2-next v3 stores resume data by task GID, independently of the info hash.
         let resume = stateDirectory.appendingPathComponent("bittorrent/torrents/\(gid).fastresume")
@@ -65,8 +65,7 @@ nonisolated enum TorrentStorage {
             if let data = try? readMetadata(resume) {
                 do {
                     let torrent = try metainfo(from: data, infoHash: hash, resume: true)
-                    try saveCopy(torrent, in: directory, name: name)
-                    return
+                    return try writeCopy(torrent, in: directory, name: name).createdURL
                 } catch MetadataError.missingV2PieceLayers {
                     // BEP 9 only transfers the info dictionary. Without v2 piece layers,
                     // a .torrent cannot be re-added by the engine. A Finder URL shortcut
@@ -80,8 +79,7 @@ nonisolated enum TorrentStorage {
                     }
                     guard let url = link.string else { throw invalidMetadata }
                     let bookmark = try PropertyListSerialization.data(fromPropertyList: ["URL": url], format: .xml, options: 0)
-                    try saveCopy(bookmark, in: directory, name: name, extension: "magnet.webloc")
-                    return
+                    return try writeCopy(bookmark, in: directory, name: name, extension: "magnet.webloc").createdURL
                 } catch let error as DownloadOperationError {
                     if attempt == 14 { throw error }
                 }
@@ -122,16 +120,20 @@ nonisolated enum TorrentStorage {
 
     @discardableResult
     static func saveCopy(_ data: Data, in directory: URL, name: String, extension suffixExtension: String = "torrent") throws -> URL {
+        try writeCopy(data, in: directory, name: name, extension: suffixExtension).url
+    }
+
+    private static func writeCopy(_ data: Data, in directory: URL, name: String, extension suffixExtension: String = "torrent") throws -> (url: URL, createdURL: URL?) {
         let base = safeName(name)
         for suffix in 0..<10_000 {
             let url = directory.appendingPathComponent(suffix == 0 ? "\(base).\(suffixExtension)" : "\(base) (\(suffix + 1)).\(suffixExtension)")
             if FileManager.default.fileExists(atPath: url.path) {
-                if (try? readMetadata(url)) == data { return url }
+                if (try? readMetadata(url)) == data { return (url, nil) }
                 continue
             }
             do {
                 try data.write(to: url, options: .withoutOverwriting)
-                return url
+                return (url, url)
             } catch let error as CocoaError where error.code == .fileWriteFileExists { continue }
         }
         throw invalidMetadata

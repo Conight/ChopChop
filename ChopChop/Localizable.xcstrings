@@ -1,6 +1,12 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Check Submission": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Check Submission" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "查询提交结果" } }
+      }
+    },
     "Search Downloads…": {
       "extractionState": "manual",
       "localizations": {
@@ -21274,6 +21280,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "上传速度：%@"
+          }
+        }
+      }
+    },
+    "Saved history · Page %lld of %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved history · Page %lld of %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存的历史 · 第 %lld 页，共 %lld 页"
+          }
+        }
+      }
+    },
+    "Previous Page": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous Page"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一页"
+          }
+        }
+      }
+    },
+    "Next Page": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next Page"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一页"
           }
         }
       }

@@ -295,7 +295,7 @@ final class DownloadReliabilityTests: XCTestCase {
         original.status = .failed
         try history.save([original])
         let reopened = try settings.makeHistoryStore()
-        let loaded = try reopened.load()
+        let loaded = try reopened.loadPage().tasks
         XCTAssertEqual(loaded.count, 1)
         XCTAssertEqual(loaded.first?.addedAt, original.addedAt)
         XCTAssertEqual(loaded.first?.addedAtIsFirstSeen, false)
@@ -308,7 +308,7 @@ final class DownloadReliabilityTests: XCTestCase {
         XCTAssertEqual(merged.count, 1)
         XCTAssertEqual(merged.first?.addedAt, original.addedAt)
         try reopened.save(merged)
-        XCTAssertEqual(try settings.makeHistoryStore().load().first?.status, .completed)
+        XCTAssertEqual(try settings.makeHistoryStore().loadPage().tasks.first?.status, .completed)
         XCTAssertEqual(DownloadHistoryStore.merge([], existing: merged, hidden: []).first?.status, .completed)
     }
 
@@ -320,11 +320,11 @@ final class DownloadReliabilityTests: XCTestCase {
         try history.save([value])
         try history.hide([value.id])
         let reopened = try settings.makeHistoryStore()
-        XCTAssertTrue(try reopened.load().isEmpty)
-        XCTAssertEqual(reopened.deletedIDs, [value.id])
-        XCTAssertTrue(DownloadHistoryStore.merge([value], existing: [], hidden: reopened.deletedIDs).isEmpty)
+        XCTAssertTrue(try reopened.loadPage().tasks.isEmpty)
+        XCTAssertEqual(try reopened.deletedIDs, [value.id])
+        XCTAssertTrue(DownloadHistoryStore.merge([value], existing: [], hidden: try reopened.deletedIDs).isEmpty)
         try reopened.save([value])
-        XCTAssertTrue(try reopened.load().isEmpty)
+        XCTAssertTrue(try reopened.loadPage().tasks.isEmpty)
     }
 
     @MainActor
@@ -344,7 +344,7 @@ final class DownloadReliabilityTests: XCTestCase {
         for secret in ["password", "signature", "private", "secret", "sensitive", "hidden", "passkey"] {
             XCTAssertFalse(json.contains(secret), secret)
         }
-        XCTAssertNil(try history.load().first?.sourceURL)
+        XCTAssertNil(try history.loadPage().tasks.first?.sourceURL)
         XCTAssertEqual(DownloadPrivacy.reusableSource("https://example.com/file.zip"), "https://example.com/file.zip")
     }
 
@@ -369,8 +369,8 @@ final class DownloadReliabilityTests: XCTestCase {
         let migrated = try PersistentSettingsStore(storeURL: url)
         XCTAssertEqual(try migrated.loadEngineSettings().rpcPort, 29099)
         let history = try migrated.makeHistoryStore()
-        XCTAssertTrue(try history.load().isEmpty)
+        XCTAssertTrue(try history.loadPage().tasks.isEmpty)
         try history.save([task()])
-        XCTAssertEqual(try migrated.makeHistoryStore().load().count, 1)
+        XCTAssertEqual(try migrated.makeHistoryStore().loadPage().tasks.count, 1)
     }
 }

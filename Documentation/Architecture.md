@@ -37,6 +37,8 @@ Programmatic quit actions call `AppTermination.request()`. AppKit's `terminateLa
 | `ED2KSearch.swift` | Search options, results and temporary search state |
 | `SystemProxy.swift` | System proxy discovery and conversion |
 | `Formatting.swift` | Shared string and localized byte formatting |
+| `DownloadHistoryStore.swift` | Database archive queries, bounded pages, identity recovery and tombstones |
+| `DownloadStoreHistory.swift` | Archive page and current engine working-set composition |
 | `DownloadFileRemoval.swift` | Safe, idempotent user-file and companion-file removal planning |
 | `DownloadFileSafety.swift` | Completed torrent payload checks, persistent safety holds and guarded resume |
 | `DownloadTaskRPCOperations.swift` | Task removal and result cleanup against the Engine |

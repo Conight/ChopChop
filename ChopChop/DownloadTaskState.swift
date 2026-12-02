@@ -234,6 +234,7 @@ nonisolated extension DownloadTask {
         isChecking = try values.decodeIfPresent(Bool.self, forKey: .isChecking) ?? false
         isFetchingMetadata = try values.decodeIfPresent(Bool.self, forKey: .isFetchingMetadata) ?? false
         requiresFileSelection = try values.decodeIfPresent(Bool.self, forKey: .requiresFileSelection) ?? false
+        ownedTorrentCopy = try values.decodeIfPresent(String.self, forKey: .ownedTorrentCopy)
         torrentDirectory = try values.decodeIfPresent(String.self, forKey: .torrentDirectory)
         torrentFileIssue = try values.decodeIfPresent(TorrentFileIssue.self, forKey: .torrentFileIssue)
         isAvailableInEngine = try values.decodeIfPresent(Bool.self, forKey: .isAvailableInEngine) ?? true

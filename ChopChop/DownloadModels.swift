@@ -230,6 +230,7 @@ nonisolated struct DownloadTask: Identifiable, Hashable, Codable, Sendable {
     var queuePosition: Int? = nil
     var scheduledStart: Date? = nil
     var torrentDirectory: String? = nil
+    var ownedTorrentCopy: String? = nil
     var torrentFileIssue: TorrentFileIssue? = nil
     var errorCode: String? = nil
     /// nil until the engine has positively identified the torrent's privacy.
@@ -242,7 +243,7 @@ nonisolated struct DownloadTask: Identifiable, Hashable, Codable, Sendable {
         case connections, destination, addedAt, errorMessage, files, peers, trackers, recentLogs, infoHash
         case isSharing, sourceURL, torrentDiagnostics, media, isChecking, isFetchingMetadata
         case requiresFileSelection, isAvailableInEngine, addedAtIsFirstSeen, queuePosition, scheduledStart
-        case torrentDirectory, torrentFileIssue, errorCode, privateTorrent, activity, publicTrackerOwnership
+        case torrentDirectory, ownedTorrentCopy, torrentFileIssue, errorCode, privateTorrent, activity, publicTrackerOwnership
     }
 
     var hasReportedTrashableFiles: Bool {

@@ -87,9 +87,18 @@ nonisolated enum TorrentFileSafety {
 }
 
 extension DownloadStore {
-    func trashFilesAfterRemoval(_ task: DownloadTask, engineTaskRemoved: Bool) throws {
+    func trashFilesAfterRemoval(_ task: DownloadTask, engineTaskRemoved: Bool, fileManager: FileManager = .default) async throws {
         if engineTaskRemoved || !engineController.hasLaunchedProcess || task.removalAction == .removeDownloadResult {
-            try DownloadTaskFileTrash.moveTaskFilesToTrash(task)
+            let plan = DownloadTaskFileTrash.plan(for: task)
+            let candidates = Set((plan.primaryTargets + plan.companionTargets + plan.emptyDirectories).map(DownloadTaskFileTrash.pathIdentity))
+            guard let historyStore else { throw CocoaError(.fileReadUnknown) }
+            let session = engineSessionID
+            var protected = try await historyStore.protectedPaths(candidates: candidates, excluding: task.id)
+            guard engineSessionID == session, !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
+            for other in tasks where other.id != task.id {
+                DownloadTaskFileTrash.protectPaths(of: other, candidates: candidates, protected: &protected)
+            }
+            try DownloadTaskFileTrash.moveTaskFilesToTrash(task, fileManager: fileManager, protected: protected)
         } else if try !DownloadTaskFileTrash.allReportedFilesAreMissing(task) {
             throw EngineError.notRunning
         }

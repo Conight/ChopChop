@@ -26,15 +26,54 @@ extension DownloadStore {
     }
 
     var canClearFinishedRecords: Bool {
-        !isUpdatingEngine && tasks.contains { $0.removalAction == .removeDownloadResult }
+        !isUpdatingEngine && (tasks.contains { $0.removalAction == .removeDownloadResult }
+            || [.completed, .failed].contains { (archiveCounts[$0] ?? 0) > 0 })
+    }
+
+    /// A read can resolve an ambiguous create. A missing or unreachable result never authorizes replay.
+    private func reconcileCreation(_ pending: PendingDownloadCreation) async -> Bool {
+        let owner = inputCoordinator.owner
+        let sessionID = engineSessionID
+        guard case .lookup(let gid, let lines) = pending else { return reportUncertainSubmission() }
+        let client = try? engineController.client()
+        let saved = tasksForIDs([gid]).first
+        if saved == nil {
+            guard let client, let snapshot = try? await client.tellStatus(gid), snapshot.task.id == gid else {
+                return reportUncertainSubmission()
+            }
+            guard engineSessionID == sessionID, inputCoordinator.owner == owner, addDraft.pendingCreation == pending else { return false }
+            if !tasks.contains(where: { $0.id == gid }), !hiddenTaskIDs.contains(gid) {
+                taskRevision += 1
+                tasks.append(snapshot.task)
+                persistTaskHistory()
+            }
+        }
+        notifications.noteAdded([gid])
+        if let client, let error = await saveSessionAfterTaskMutation(using: client) {
+            postError(error, title: String(localized: "Save Session Failed"))
+        }
+        guard engineSessionID == sessionID, inputCoordinator.owner == owner, addDraft.pendingCreation == pending else { return false }
+        addDraft.pendingCreation = nil
+        revealTaskIDs([gid])
+        guard addDraft.resourceLines.starts(with: lines) else { return false }
+        addDraft.rawInput = addDraft.resourceLines.dropFirst(lines.count).joined(separator: "\n")
+        guard addDraft.resourceLines.isEmpty else { return false }
+        addDraft = defaultAddDraft()
+        return true
+    }
+
+    private func reportUncertainSubmission() -> Bool {
+        postError(String(localized: "The previous submission result is unknown. Check Downloads before creating another task."), title: String(localized: "Submission Needs Review"))
+        return false
     }
 
     @discardableResult
     func submitDraft() async -> Bool {
-        guard !browserSubmissionIsUncertain() else {
-            postError(String(localized: "The previous submission result is unknown. Check Downloads before creating another task."), title: String(localized: "Submission Needs Review"))
-            return false
-        }
+        guard !submittingDraft else { return false }
+        submittingDraft = true
+        defer { submittingDraft = false }
+        if let pending = addDraft.pendingCreation { return await reconcileCreation(pending) }
+        guard !browserSubmissionIsUncertain() else { return reportUncertainSubmission() }
         guard addDraft.isSubmittable else {
             postError(DownloadDraftError.unsupportedProtocol, title: String(localized: "Invalid Download"))
             return false
@@ -85,13 +124,27 @@ extension DownloadStore {
         }
         let submissionDraft = addDraft
         let owner = inputCoordinator.owner
+        let lines = submissionDraft.resourceLines
+        let reservedGIDs = (0..<(submissionDraft.treatLinesAsMirrors ? 1 : lines.count)).map { _ in
+            String(format: "%016llx", UInt64.random(in: 1...UInt64.max))
+        }
+        func recordUncertain(at index: Int) {
+            guard inputCoordinator.owner == owner, submissionDraft.browserRequestID == nil else { return }
+            let source = (try? submissionDraft.normalizedResources())?[index] ?? lines[index]
+            if submissionDraft.importedDocuments[source]?.kind == .metalink ||
+                ((URL(string: source)?.isFileURL == true || source.hasPrefix("/")) && AddDownloadDraft.detectProtocol(for: source) == .metalink) {
+                addDraft.pendingCreation = .review // A Metalink descriptor can create multiple engine-assigned GIDs.
+            } else {
+                addDraft.pendingCreation = .lookup(gid: reservedGIDs[index], lines: submissionDraft.treatLinesAsMirrors ? lines : [lines[index]])
+            }
+        }
         do {
             let client = try engineController.client()
             let gids = try await client.addDownloads(
                 submissionDraft,
                 fallbackDirectory: engineSettings.downloadDirectoryPath,
                 autoOrganize: preferences.autoOrganizeFiles,
-                ed2kContext: ed2kDownloadContext()
+                ed2kContext: ed2kDownloadContext(), reservedGIDs: reservedGIDs
             )
             rememberSubmittedTasks(gids, draft: submissionDraft)
             noteBrowserTasks(gids, confirmed: true, requestID: submissionDraft.browserRequestID, owner: owner)
@@ -113,12 +166,15 @@ extension DownloadStore {
             noteBrowserTasks(partial.addedIDs, requestID: submissionDraft.browserRequestID)
             if let id = submissionDraft.browserRequestID { browserCapture.receiptStore.update(id) { $0.state = .unknown } }
             if inputCoordinator.owner == owner { addDraft.rawInput = submissionDraft.resourceLines.dropFirst(partial.addedIDs.count).joined(separator: "\n") }
+            if partial.uncertain { recordUncertain(at: partial.addedIDs.count) }
             if let client = try? engineController.client() { _ = await saveSessionAfterTaskMutation(using: client) }
             _ = await refreshTasks(reportErrors: false)
             postError(partial, title: String(localized: "Some Downloads Were Added"))
             return false
         } catch {
+            if DownloadSubmissionOutcome.isUncertain(error) { recordUncertain(at: 0) }
             noteUncertainBrowserSubmission(error, requestID: submissionDraft.browserRequestID)
+            if addDraft.pendingCreation != nil { return reportUncertainSubmission() }
             postError(error, title: String(localized: "Add Download Failed"))
             return false
         }

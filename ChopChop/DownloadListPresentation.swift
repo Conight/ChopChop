@@ -37,6 +37,7 @@ nonisolated struct DownloadRowPresentation: Equatable {
     var canReorderInQueue: Bool
     var primaryControlAction: DownloadTaskControlAction?
     var canEditAndAddAgain: Bool
+    var isAvailableInEngine: Bool
     var canRevealInFinder: Bool
     var destination: String
     var totalLength: Int64
@@ -51,6 +52,7 @@ nonisolated struct DownloadRowPresentation: Equatable {
         scheduledStart = task.scheduledStart; isTorrentLike = task.isTorrentLike
         showsTransferRates = display.showsTransferRates; canReorderInQueue = task.canReorderInQueue
         primaryControlAction = task.primaryControlAction; canEditAndAddAgain = task.canEditAndAddAgain
+        isAvailableInEngine = task.isAvailableInEngine
         canRevealInFinder = task.status == .completed && DownloadFileLocation.revealURL(for: task) != nil
         destination = task.destination; totalLength = task.totalLength
         queuePosition = task.queuePosition; addedAt = task.addedAt

@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Darwin
 
 nonisolated enum DownloadTaskTrashPath {
     static func isReportedUserContentPath(_ path: String) -> Bool {
@@ -12,6 +13,7 @@ nonisolated enum DownloadTaskTrashPath {
 nonisolated struct DownloadTaskTrashPlan: Equatable, Sendable {
     var primaryTargets: [URL]
     var companionTargets: [URL]
+    var emptyDirectories: [URL] = []
 }
 
 nonisolated enum DownloadTaskFileTrash {
@@ -21,6 +23,7 @@ nonisolated enum DownloadTaskFileTrash {
             : URL(fileURLWithPath: task.destination).standardizedFileURL
         let reportedURLs = uniqueURLs(
             task.reportedTrashableFiles
+                .filter { !task.isTorrentLike || $0.isSelected || $0.completedLength > 0 }
                 .map(\.diskPath)
                 .filter(DownloadTaskTrashPath.isReportedUserContentPath)
                 .map { URL(fileURLWithPath: $0).standardizedFileURL }
@@ -30,21 +33,44 @@ nonisolated enum DownloadTaskFileTrash {
                     return url.path != destinationURL.path
                 }
         )
-        if task.isTorrentLike, let destinationURL, destinationURL.path != "/",
-           task.torrentDirectory == destinationURL.path, !reportedURLs.isEmpty,
-           reportedURLs.allSatisfy({ $0.path.hasPrefix(destinationURL.path + "/") }) {
-            return DownloadTaskTrashPlan(primaryTargets: [destinationURL], companionTargets: [])
+        var companions = companionTargets(for: reportedURLs, task: task, destinationURL: destinationURL)
+        let ownedDirectory = destinationURL?.path == task.torrentDirectory && task.isTorrentLike
+        if ownedDirectory, let path = task.ownedTorrentCopy, let destinationURL,
+           URL(fileURLWithPath: path).standardizedFileURL.deletingLastPathComponent().path == destinationURL.path {
+            companions.append(URL(fileURLWithPath: path))
         }
-        let primaryTargets = primaryTargets(
-            for: reportedURLs,
-            destinationURL: destinationURL,
-            fileManager: fileManager
-        )
-        let companionTargets = companionTargets(for: primaryTargets, task: task, destinationURL: destinationURL)
-        return DownloadTaskTrashPlan(primaryTargets: primaryTargets, companionTargets: companionTargets)
+        var directories = Set<URL>()
+        if let root = destinationURL, root.path != "/" {
+            for file in reportedURLs where file.path.hasPrefix(root.path + "/") {
+                var parent = file.deletingLastPathComponent()
+                while parent.path.hasPrefix(root.path + "/") {
+                    directories.insert(parent)
+                    parent = parent.deletingLastPathComponent()
+                }
+            }
+            if ownedDirectory { directories.insert(root) }
+        }
+        return DownloadTaskTrashPlan(primaryTargets: reportedURLs, companionTargets: uniqueURLs(companions),
+            emptyDirectories: directories.sorted { $0.path.count > $1.path.count })
     }
 
-    static func moveTaskFilesToTrash(_ task: DownloadTask, fileManager: FileManager = .default) throws {
+    static func pathIdentity(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping.lowercased()
+    }
+
+    static func protectPaths(of task: DownloadTask, candidates: Set<String>, protected: inout Set<String>) {
+        let plan = plan(for: task)
+        let paths = task.files.map(\.path) + [task.destination]
+        let urls = plan.primaryTargets + plan.companionTargets + plan.emptyDirectories
+            + paths.filter(DownloadTaskTrashPath.isReportedUserContentPath).map { URL(fileURLWithPath: $0) }
+        for url in urls {
+            let key = pathIdentity(url)
+            if candidates.contains(key) { protected.insert(key) }
+        }
+    }
+
+    static func moveTaskFilesToTrash(_ task: DownloadTask, fileManager: FileManager = .default,
+                                     protected: Set<String> = []) throws {
         let plan = plan(for: task, fileManager: fileManager)
         guard !plan.primaryTargets.isEmpty else {
             if task.errorCode != "14", !task.files.isEmpty && task.files.allSatisfy({ $0.storagePath == "" }) { return }
@@ -52,10 +78,13 @@ nonisolated enum DownloadTaskFileTrash {
         }
 
         var failures: [DownloadFileTrashError] = []
-        for target in plan.primaryTargets {
+        for target in plan.primaryTargets where !protected.contains(pathIdentity(target)) {
             do {
                 // fileExists also returns false on access errors. Only a missing path is success.
-                guard try DownloadFilePresence.exists(at: target, fileManager: fileManager) else { continue }
+                let attributes = try fileManager.attributesOfItem(atPath: target.path)
+                guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                    throw CocoaError(.fileWriteInvalidFileName)
+                }
                 try fileManager.trashItem(at: target, resultingItemURL: nil)
             } catch {
                 // Finder may remove a file between our check and the Trash operation.
@@ -69,8 +98,12 @@ nonisolated enum DownloadTaskFileTrash {
         if let failure = failures.first {
             throw failure
         }
-        for companion in plan.companionTargets where fileManager.fileExists(atPath: companion.path) {
+        for companion in plan.companionTargets where !protected.contains(pathIdentity(companion)) {
+            guard (try? fileManager.attributesOfItem(atPath: companion.path)[.type]) as? FileAttributeType == .typeRegular else { continue }
             try? fileManager.trashItem(at: companion, resultingItemURL: nil)
+        }
+        for directory in plan.emptyDirectories where !protected.contains(pathIdentity(directory)) {
+            _ = rmdir(directory.path) // Refuses non-empty directories, even if a file just appeared.
         }
     }
 
@@ -87,42 +120,6 @@ nonisolated enum DownloadTaskFileTrash {
         return true
     }
 
-    private static func primaryTargets(
-        for reportedURLs: [URL],
-        destinationURL: URL?,
-        fileManager: FileManager
-    ) -> [URL] {
-        guard reportedURLs.count > 1, let destinationURL else {
-            return reportedURLs
-        }
-        let firstChildren = reportedURLs.compactMap {
-            firstChildURL(of: $0, under: destinationURL)
-        }
-        guard firstChildren.count == reportedURLs.count,
-              let commonChild = firstChildren.first,
-              firstChildren.allSatisfy({ $0.path == commonChild.path }) else {
-            return reportedURLs
-        }
-
-        var isDirectory: ObjCBool = false
-        if fileManager.fileExists(atPath: commonChild.path, isDirectory: &isDirectory),
-           isDirectory.boolValue {
-            return [commonChild]
-        }
-        return reportedURLs
-    }
-
-    private static func firstChildURL(of url: URL, under destinationURL: URL) -> URL? {
-        let destinationPath = destinationURL.path.hasSuffix("/")
-            ? destinationURL.path
-            : destinationURL.path + "/"
-        guard url.path.hasPrefix(destinationPath) else { return nil }
-        let suffix = String(url.path.dropFirst(destinationPath.count))
-        guard let childName = suffix.split(separator: "/", maxSplits: 1).first,
-              !childName.isEmpty else { return nil }
-        return destinationURL.appendingPathComponent(String(childName)).standardizedFileURL
-    }
-
     private static func companionTargets(
         for primaryTargets: [URL],
         task: DownloadTask,
@@ -133,7 +130,7 @@ nonisolated enum DownloadTaskFileTrash {
         }
         if let destinationURL,
            let infoHash = task.infoHash?.trimmedForEngine,
-           !infoHash.isEmpty {
+           !infoHash.isEmpty, infoHash.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
             companions.append(
                 destinationURL
                     .appendingPathComponent(infoHash + ".aria2")

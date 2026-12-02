@@ -2,14 +2,18 @@ import {CaptureError} from './i18n.js';
 import {normalizeLinks, bridgeRequest, requestFingerprint, checkBridgeCapabilities} from './core.js';
 let admission = Promise.resolve();
 
+function enqueue(operation) {
+  const job = admission.then(operation);
+  admission = job.catch(() => {});
+  return job;
+}
+
 export function handoff(urls, context) {
   const pairingRead = chrome.storage.local.get('pairing');
-  const job = admission.then(async () => {
+  return enqueue(async () => {
     const {pairing = ''} = await pairingRead;
     return submit(urls, context, pairing);
   });
-  admission = job.catch(() => {});
-  return job;
 }
 async function submit(values, context, pairing) {
   const urls = normalizeLinks(values);
@@ -51,7 +55,7 @@ async function submit(values, context, pairing) {
 export async function recentReceipts(revealID) {
   // Serialize reads with admission so a status update cannot drop a newly
   // persisted identity from local storage.
-  return admission = admission.catch(() => {}).then(async () => {
+  return enqueue(async () => {
     const {pairing = ''} = await chrome.storage.local.get('pairing');
     await checkBridgeCapabilities(pairing);
     const scope = await requestFingerprint(pairing);

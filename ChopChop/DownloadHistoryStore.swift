@@ -3,77 +3,289 @@ import SwiftData
 
 @Model
 final class PersistentDownloadRecord {
+    #Index<PersistentDownloadRecord>([\.isDeleted, \.statusOrder, \.addedAt], [\.indexVersion], [\.isDeleted, \.isFinishedRecord])
     @Attribute(.unique) var gid: String
     var snapshot: Data?
     var isDeleted: Bool = false
     var completionObserved: Bool = false
+    // Defaults allow lightweight migration of the existing store. Backfill is bounded.
+    var indexVersion: Int = 0
+    var searchText: String = ""
+    var statusOrder: Int = 0
+    var addedAt: Date = Date(timeIntervalSince1970: 0)
+    var isTorrent: Bool = false
+    var protocolName: String = ""
+    var isFinishedRecord: Bool = false
 
     init(gid: String, snapshot: Data? = nil, isDeleted: Bool = false) {
         self.gid = gid
         self.snapshot = snapshot
         self.isDeleted = isDeleted
     }
+
+    func index(_ task: DownloadTask) {
+        searchText = (task.name + "\n" + task.destination).lowercased()
+        statusOrder = task.status.sortOrder
+        addedAt = task.addedAt
+        isTorrent = task.isTorrentLike
+        protocolName = task.protocolKind.rawValue
+        isFinishedRecord = task.removalAction == .removeDownloadResult
+        indexVersion = 1
+    }
 }
 
+nonisolated struct DownloadHistoryPage {
+    static let size = 100
+    var tasks: [DownloadTask]
+    var index: Int
+    var totalCount: Int
+    var pageCount: Int { max(1, (totalCount + Self.size - 1) / Self.size) }
+    var hasNext: Bool { index + 1 < pageCount }
+}
+
+/// The database owns the archive. Only the current page and the engine working set
+/// enter DownloadStore; short-lived contexts never retain every history payload.
 @MainActor
 final class DownloadHistoryStore {
-    private let context: ModelContext
-    private var records: [String: PersistentDownloadRecord]
+    private let container: ModelContainer
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     init(context: ModelContext) throws {
-        self.context = context
-        context.autosaveEnabled = false
-        records = Dictionary(try context.fetch(FetchDescriptor<PersistentDownloadRecord>()).map { ($0.gid, $0) },
-                             uniquingKeysWith: { first, _ in first })
+        container = context.container
         encoder.outputFormatting = .sortedKeys
+        while try backfillBatch() {}
     }
 
-    var deletedIDs: Set<String> { Set(records.values.filter(\.isDeleted).map(\.gid)) }
+    private func makeContext() -> ModelContext {
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        return context
+    }
 
-    func load() throws -> [DownloadTask] {
-        try records.values.filter { !$0.isDeleted }.compactMap { record in
-            guard let data = record.snapshot else { return nil }
-            return try decoder.decode(DownloadTask.self, from: data).disconnectedSnapshot
-        }.sorted(by: Self.ordered)
+    private func backfillBatch() throws -> Bool {
+        let context = makeContext()
+        var descriptor = FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate { $0.indexVersion == 0 })
+        descriptor.fetchLimit = DownloadHistoryPage.size
+        let records = try context.fetch(descriptor)
+        for record in records {
+            if record.isDeleted { record.indexVersion = 1 }
+            else if let task = try decodeSnapshot(record) { record.index(task) }
+        }
+        if context.hasChanges { try context.save() }
+        return !records.isEmpty
+    }
+
+    private func decodeSnapshot(_ record: PersistentDownloadRecord) throws -> DownloadTask? {
+        if let data = record.snapshot {
+            do { return try decoder.decode(DownloadTask.self, from: data).disconnectedSnapshot }
+            catch is DecodingError { /* Keep the original bytes for recovery. */ }
+        }
+        record.indexVersion = -1
+        return nil
+    }
+
+    private func predicate(destination: SidebarDestination = .all, query: String = "",
+                           excluding ids: Set<String> = []) -> Predicate<PersistentDownloadRecord> {
+        let excluded = Array(ids)
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = #Predicate<PersistentDownloadRecord> { !$0.isDeleted && $0.indexVersion == 1 && !excluded.contains($0.gid)
+            && (text.isEmpty || $0.searchText.contains(text)) }
+        let scope: Predicate<PersistentDownloadRecord>
+        switch destination {
+        case .all: return base
+        case .active: scope = #Predicate { $0.statusOrder == 0 }
+        case .waiting: scope = #Predicate { $0.statusOrder == 1 || $0.statusOrder == 2 }
+        case .completed: scope = #Predicate { $0.statusOrder == 4 }
+        case .failed: scope = #Predicate { $0.statusOrder == 3 }
+        case .torrents: scope = #Predicate { $0.isTorrent }
+        case .ed2k: scope = #Predicate { $0.protocolName == "ED2K" }
+        case .browserCapture: scope = #Predicate { _ in false }
+        }
+        return #Predicate { base.evaluate($0) && scope.evaluate($0) }
+    }
+
+    func loadPage(destination: SidebarDestination = .all, query: String = "", index: Int = 0,
+                  excluding ids: Set<String> = []) throws -> DownloadHistoryPage {
+        let filter = predicate(destination: destination, query: query, excluding: ids)
+        while true {
+            let context = makeContext()
+            var descriptor = FetchDescriptor<PersistentDownloadRecord>(predicate: filter,
+                sortBy: [SortDescriptor(\.statusOrder), SortDescriptor(\.addedAt, order: .reverse), SortDescriptor(\.gid)])
+            let count = try context.fetchCount(descriptor)
+            let page = min(max(0, index), max(0, (count - 1) / DownloadHistoryPage.size))
+            descriptor.fetchLimit = DownloadHistoryPage.size
+            descriptor.fetchOffset = page * DownloadHistoryPage.size
+            let tasks = try context.fetch(descriptor).compactMap { try decodeSnapshot($0) }
+            if !context.hasChanges { return DownloadHistoryPage(tasks: tasks, index: page, totalCount: count) }
+            try context.save() // Refill the page and recount after excluding unreadable rows.
+        }
+    }
+
+    func pageIndex(containing task: DownloadTask, excluding ids: Set<String>) throws -> Int {
+        let base = predicate(excluding: ids)
+        let order = task.status.sortOrder
+        let date = task.addedAt
+        let gid = task.id
+        let preceding = #Predicate<PersistentDownloadRecord> { row in
+            base.evaluate(row) && (row.statusOrder < order || (row.statusOrder == order &&
+                (row.addedAt > date || (row.addedAt == date && row.gid < gid))))
+        }
+        return try makeContext().fetchCount(FetchDescriptor(predicate: preceding)) / DownloadHistoryPage.size
+    }
+
+    /// Scan only on explicit file deletion. SwiftData releases each batch on the worker.
+    @concurrent
+    private static func scanFileOwners(in container: ModelContainer, candidates: Set<String>,
+                                       excluding gid: String) async throws -> Set<String> {
+        let context = ModelContext(container)
+        let decoder = JSONDecoder()
+        let owners = FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate {
+            !$0.isDeleted && $0.indexVersion == 1 && $0.gid != gid
+        })
+        var protected = Set<String>()
+        try context.enumerate(owners, batchSize: DownloadHistoryPage.size) { row in
+            try Task.checkCancellation()
+            guard !candidates.isSubset(of: protected), let data = row.snapshot else { return }
+            let other = try decoder.decode(DownloadTask.self, from: data)
+            DownloadTaskFileTrash.protectPaths(of: other, candidates: candidates, protected: &protected)
+        }
+        return protected
+    }
+
+    func protectedPaths(candidates: Set<String>, excluding gid: String) async throws -> Set<String> {
+        try await Self.scanFileOwners(in: container, candidates: candidates, excluding: gid)
+    }
+
+    func counts(excluding ids: Set<String>) throws -> [SidebarDestination: Int] {
+        let context = makeContext()
+        return try Dictionary(uniqueKeysWithValues: SidebarDestination.allCases.map { destination in
+            (destination, try context.fetchCount(FetchDescriptor<PersistentDownloadRecord>(predicate: predicate(destination: destination, excluding: ids))))
+        })
+    }
+
+    func load(ids: Set<String>) throws -> [DownloadTask] {
+        guard !ids.isEmpty else { return [] }
+        let requested = Array(ids)
+        let context = makeContext()
+        let records = try context.fetch(FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate {
+            requested.contains($0.gid) && !$0.isDeleted && $0.indexVersion == 1
+        }))
+        let tasks = try records.compactMap { try decodeSnapshot($0) }
+        if context.hasChanges { try context.save() }
+        return tasks
+    }
+
+    var deletedIDs: Set<String> {
+        get throws { try deletedIDs(matching: nil) }
+    }
+
+    func deletedIDs(matching ids: Set<String>?) throws -> Set<String> {
+        if let ids, ids.isEmpty { return [] }
+        let context = makeContext()
+        let requested = Array(ids ?? [])
+        let all = ids == nil
+        var descriptor = FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate { $0.isDeleted && (all || requested.contains($0.gid)) })
+        descriptor.propertiesToFetch = [\.gid]
+        return Set(try context.fetch(descriptor).map(\.gid))
     }
 
     func save(_ tasks: [DownloadTask]) throws {
-        for task in tasks where records[task.id]?.isDeleted != true {
-            let data = try encoder.encode(DownloadPrivacy.historySnapshot(task))
-            if let record = records[task.id] {
-                if record.snapshot != data { record.snapshot = data }
-            } else {
-                let record = PersistentDownloadRecord(gid: task.id, snapshot: data)
-                records[task.id] = record
-                context.insert(record)
+        // Chunking also bounds SwiftData's registered model/payload lifetime during imports.
+        for start in stride(from: 0, to: tasks.count, by: DownloadHistoryPage.size) {
+            let context = makeContext()
+            let batch = Array(tasks[start..<min(tasks.count, start + DownloadHistoryPage.size)])
+            let ids = batch.map(\.id)
+            let records = Dictionary(try context.fetch(FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate { ids.contains($0.gid) })).map { ($0.gid, $0) }, uniquingKeysWith: { first, _ in first })
+            for task in batch where records[task.id]?.isDeleted != true {
+                let snapshot = DownloadPrivacy.historySnapshot(task)
+                let data = try encoder.encode(snapshot)
+                let record: PersistentDownloadRecord
+                if let existing = records[task.id] { record = existing }
+                else { record = PersistentDownloadRecord(gid: task.id); context.insert(record) }
+                if record.snapshot != data { record.snapshot = data; record.index(snapshot) }
             }
+            if context.hasChanges { try context.save() }
         }
-        if context.hasChanges { try context.save() }
     }
 
     func hide(_ ids: Set<String>) throws {
-        // Keep only GIDs as tombstones. Offline clearing cannot be undone by a stale poll.
+        let context = makeContext()
+        let requested = Array(ids)
+        var descriptor = FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate { requested.contains($0.gid) })
+        descriptor.propertiesToFetch = [\.gid]
+        let records = Dictionary(try context.fetch(descriptor).map { ($0.gid, $0) }, uniquingKeysWith: { first, _ in first })
         for id in ids {
             let record = records[id] ?? PersistentDownloadRecord(gid: id)
-            if records[id] == nil { context.insert(record); records[id] = record }
+            if records[id] == nil { context.insert(record) }
             record.isDeleted = true
             record.snapshot = nil
+            record.searchText = ""
+            record.statusOrder = 0
+            record.addedAt = Date(timeIntervalSince1970: 0)
+            record.isTorrent = false
+            record.protocolName = ""
+            record.completionObserved = false
+            record.isFinishedRecord = false
+            record.indexVersion = 1
         }
-        do { try context.save() }
-        catch {
-            context.rollback()
-            records = Dictionary(try context.fetch(FetchDescriptor<PersistentDownloadRecord>()).map { ($0.gid, $0) },
-                                 uniquingKeysWith: { first, _ in first })
-            throw error
+        try context.save()
+    }
+
+    func hideFinishedRecords() throws {
+        // Do not materialize every GID or payload when clearing a large archive.
+        while true {
+            let ids = try nextFinishedIDs()
+            guard !ids.isEmpty else { return }
+            try hide(ids)
         }
     }
 
-    func hasObservedCompletion(_ id: String) -> Bool { records[id]?.completionObserved == true }
+    private func nextFinishedIDs() throws -> Set<String> {
+        let context = makeContext()
+        var descriptor = FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate { !$0.isDeleted && $0.indexVersion == 1 && $0.isFinishedRecord })
+        descriptor.propertiesToFetch = [\.gid]
+        descriptor.fetchLimit = DownloadHistoryPage.size
+        return Set(try context.fetch(descriptor).map(\.gid))
+    }
+
+    func unobservedCompletionIDs(in ids: Set<String>) throws -> Set<String> {
+        guard !ids.isEmpty else { return [] }
+        let context = makeContext()
+        let requested = Array(ids)
+        var descriptor = FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate {
+            requested.contains($0.gid) && !$0.isDeleted && !$0.completionObserved
+        })
+        descriptor.propertiesToFetch = [\.gid]
+        return Set(try context.fetch(descriptor).map(\.gid))
+    }
+
+    func hasObservedCompletion(_ id: String) throws -> Bool {
+        let context = makeContext()
+        return try context.fetchCount(FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate {
+            $0.gid == id && !$0.isDeleted && $0.completionObserved
+        })) == 1
+    }
+
+    func statusCounts(excluding ids: Set<String>) throws -> [DownloadStatus: Int] {
+        let context = makeContext()
+        let excluded = Array(ids)
+        return try Dictionary(uniqueKeysWithValues: DownloadStatus.allCases.map { status in
+            let order = status.sortOrder
+            return (status, try context.fetchCount(FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate {
+                !$0.isDeleted && $0.indexVersion == 1 && !excluded.contains($0.gid) && $0.statusOrder == order
+            })))
+        })
+    }
 
     func markCompletionsObserved(_ ids: Set<String>) throws {
-        for id in ids where records[id]?.isDeleted == false { records[id]?.completionObserved = true }
+        let context = makeContext()
+        let requested = Array(ids)
+        var descriptor = FetchDescriptor<PersistentDownloadRecord>(predicate: #Predicate { requested.contains($0.gid) && !$0.isDeleted })
+        descriptor.propertiesToFetch = [\.gid, \.completionObserved]
+        for record in try context.fetch(descriptor) {
+            record.completionObserved = true
+        }
         if context.hasChanges { try context.save() }
     }
 
@@ -101,6 +313,7 @@ final class DownloadHistoryStore {
                     task.publicTrackerOwnership = old.publicTrackerOwnership
                 }
                 task.scheduledStart = old.scheduledStart
+                task.ownedTorrentCopy = old.ownedTorrentCopy
                 task.torrentDirectory = old.torrentDirectory
                 task.torrentFileIssue = old.torrentFileIssue
                 task.addedAt = old.addedAt
@@ -114,9 +327,13 @@ final class DownloadHistoryStore {
                     task.trackers = old.trackers.filter { urls.contains($0.url) }
                 }
                 // File UUIDs are presentation identity, not engine state. Preserve them across polls.
+                struct FileKey: Hashable { let index: Int; let path: String }
+                let fileIDs = Dictionary(old.files.map { (FileKey(index: $0.index, path: $0.path), $0.id) },
+                                         uniquingKeysWith: { first, _ in first })
                 for index in task.files.indices {
-                    if let file = old.files.first(where: { $0.index == task.files[index].index && $0.path == task.files[index].path }) {
-                        task.files[index].id = file.id
+                    let file = task.files[index]
+                    if let id = fileIDs[FileKey(index: file.index, path: file.path)] {
+                        task.files[index].id = id
                     }
                 }
             }
@@ -127,7 +344,7 @@ final class DownloadHistoryStore {
         return result.values.sorted(by: ordered)
     }
 
-    private static func ordered(_ lhs: DownloadTask, _ rhs: DownloadTask) -> Bool {
+    static func ordered(_ lhs: DownloadTask, _ rhs: DownloadTask) -> Bool {
         if lhs.status != rhs.status { return lhs.status.sortOrder < rhs.status.sortOrder }
         if lhs.addedAt != rhs.addedAt { return lhs.addedAt > rhs.addedAt }
         return lhs.id < rhs.id

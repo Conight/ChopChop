@@ -35,7 +35,10 @@ nonisolated enum DownloadTaskRPCOperations {
                 try await removeDownloadResultIfPresent(task.id, using: client)
                 return EngineDownloadFilePolicy.preservingOwnedPaths(snapshot, previous: task)
             }
-            if capture { snapshot = try await stoppedSnapshot(task, using: client) }
+            if captureFiles {
+                let stopped = try await stoppedSnapshot(task, using: client)
+                if capture { snapshot = stopped }
+            }
             await removeDownloadResultBestEffort(task.id, using: client)
         case .removeDownloadResult:
             if capture {

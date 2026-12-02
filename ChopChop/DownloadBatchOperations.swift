@@ -79,7 +79,7 @@ extension DownloadStore {
                 var removed = task
                 if let client { removed = try await DownloadTaskRPCOperations.remove(task, using: client, captureFiles: includingFiles) }
                 guard session == engineSessionID, !isShuttingDown else { break }
-                if includingFiles { try trashFilesAfterRemoval(removed, engineTaskRemoved: engineTaskRemoved) }
+                if includingFiles { try await trashFilesAfterRemoval(removed, engineTaskRemoved: engineTaskRemoved) }
                 cancelSchedule(id)
                 try hideHistory([id])
             } catch { failures += 1; lastError = DownloadPrivacy.redact(error.localizedDescription) }

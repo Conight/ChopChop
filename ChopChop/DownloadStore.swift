@@ -96,6 +96,11 @@ final class DownloadStore {
     var addDraftNotice: String?
     let historyStore: DownloadHistoryStore?
     var hiddenTaskIDs: Set<String> = []
+    var engineTaskIDs: Set<String> = []
+    var historyExcludedIDs: Set<String> = []
+    var historyQueryRevision = 0
+    var historyPage = DownloadHistoryPage(tasks: [], index: 0, totalCount: 0)
+    var archiveCounts: [SidebarDestination: Int] = [:]
     var sessionProtectedTorrentIDs: Set<String> = []
     var taskRevision = 0
     var refreshSequence = 0
@@ -145,7 +150,9 @@ final class DownloadStore {
         }
     }
     var speedSamples: [SpeedSample] = []
-    var selectedDestination: SidebarDestination = .all
+    var selectedDestination: SidebarDestination = .all {
+        didSet { if oldValue != selectedDestination { reloadHistoryPage(index: 0) } }
+    }
     var selectedTaskIDs: Set<DownloadTask.ID> = []
     var selectedTaskID: DownloadTask.ID? {
         get { selectedTaskIDs.count == 1 ? selectedTaskIDs.first : nil }
@@ -153,8 +160,11 @@ final class DownloadStore {
     }
     var batchOperationIssue: String?
     var isPerformingBatchOperation = false
-    var searchQuery = ""
+    var searchQuery = "" {
+        didSet { if oldValue != searchQuery { reloadHistoryPage(index: 0) } }
+    }
     var addDraft = AddDownloadDraft()
+    var submittingDraft = false
     var isReorderingQueue = false
     var trackerSyncFeedback = ActionFeedback.idle
     var bootstrapSyncFeedback = ActionFeedback.idle
@@ -286,22 +296,27 @@ final class DownloadStore {
             loadedPreferences = AppPreferences()
         }
 
-        var loadedHistory: [DownloadTask] = []
+        var loadedPage = DownloadHistoryPage(tasks: [], index: 0, totalCount: 0)
+        var loadedCounts: [SidebarDestination: Int] = [:]
         var resolvedHistory: DownloadHistoryStore?
         var loadHistoryIssue: String?
         do {
             resolvedHistory = try resolvedSettingsStore?.makeHistoryStore()
-            loadedHistory = try resolvedHistory?.load() ?? []
+            if let resolvedHistory {
+                loadedPage = try resolvedHistory.loadPage()
+                loadedCounts = try resolvedHistory.counts(excluding: [])
+            }
             if resolvedHistory == nil { loadHistoryIssue = String(localized: "Download history storage is unavailable.") }
         } catch {
             loadHistoryIssue = String(localized: "Could not load download history: \(DownloadPrivacy.redact(error.localizedDescription))")
         }
         self.notifications = notificationCoordinator ?? DownloadNotificationCoordinator()
         self.historyStore = resolvedHistory
-        self.hiddenTaskIDs = resolvedHistory?.deletedIDs ?? []
+        self.historyPage = DownloadHistoryPage(tasks: [], index: loadedPage.index, totalCount: loadedPage.totalCount)
+        self.archiveCounts = loadedCounts
         self.historyIssue = loadHistoryIssue
-        self.tasks = loadedHistory
-        listPresentation.update(loadedHistory)
+        self.tasks = loadedPage.tasks
+        listPresentation.update(loadedPage.tasks)
         self.engineInstallationManager = engineInstallationManager ?? EngineInstallationManager()
         self.settingsStore = resolvedSettingsStore
         self.engineController = engineController ?? Aria2NextEngineController()
@@ -337,7 +352,7 @@ final class DownloadStore {
                     self.startPlanClock()
                 }
             }.store(in: &wakeObservers)
-        mediaDownloads.onUnknownCreation = { [weak self] error, draft in self?.noteUncertainBrowserSubmission(error, requestID: draft.browserRequestID) }
+        mediaDownloads.onUnknownCreation = { [weak self] error, draft in self?.noteUnknownInspection(error, draft: draft) }
         mediaDownloads.onAdded = { [weak self] gid, draft in self?.rememberSubmittedTasks([gid], draft: draft) }
         mediaDownloads.onDiscarded = { [weak self] gid in
             do { try self?.hideHistory([gid]) }
@@ -764,7 +779,8 @@ final class DownloadStore {
     }
 
     func count(for destination: SidebarDestination) -> Int {
-        listPresentation.visibleRows(for: destination).count
+        guard historyStore != nil else { return listPresentation.visibleRows(for: destination).count }
+        return (archiveCounts[destination] ?? 0) + listPresentation.visibleRows(for: destination).filter { historyExcludedIDs.contains($0.id) || $0.presentation.isAvailableInEngine }.count
     }
 
     func adoptDownloadDirectory(_ url: URL) {
@@ -917,6 +933,7 @@ final class DownloadStore {
         guard inputCoordinator.owner == owner else { return }
         finishBrowserPart()
         if let original = inputCoordinator.finish(owner: owner) { addDraft = original }
+        else { addDraft.pendingCreation = nil }
         importIssues = []
         addDraftNotice = nil
     }
@@ -927,9 +944,7 @@ final class DownloadStore {
     }
 
     private func showNotifiedDownloads(_ ids: [String]) {
-        searchQuery = ""
-        selectedDestination = .all
-        selectedTaskID = ids.first { id in tasks.contains { $0.id == id } }
+        if let first = tasksForIDs(ids).first { revealTaskIDs([first.id]) }
         notificationNavigationRevision += 1
     }
 
@@ -1171,7 +1186,7 @@ final class DownloadStore {
     }
 
     func prepareBitTorrentFileSelection() async {
-        guard !browserSubmissionIsUncertain() else {
+        guard addDraft.pendingCreation == nil, !browserSubmissionIsUncertain() else {
             postError(String(localized: "The previous submission result is unknown. Check Downloads before creating another task."), title: String(localized: "Submission Needs Review"))
             return
         }
@@ -1267,7 +1282,7 @@ final class DownloadStore {
             _ = await refreshTasks(reportErrors: false)
         } catch {
             guard isCurrentBitTorrentSelection(requestID) else { return }
-            if bitTorrentSelectionSession?.metadataTaskID == nil { noteUncertainBrowserSubmission(error, requestID: draft.browserRequestID) }
+            if bitTorrentSelectionSession?.metadataTaskID == nil { noteUnknownInspection(error, draft: draft) }
             // Retain the GID and any acquired metadata so a retry doesn't start discovery over.
             updateBitTorrentSelectionSession {
                 $0.phase = .failed
@@ -1388,8 +1403,12 @@ final class DownloadStore {
         let metadataURL = metadataFilePath.map { URL(fileURLWithPath: $0) }
             ?? AddDownloadDraft.localTorrentFileURL(source)
         let state = EngineStorage(supportDirectory: try Aria2NextPaths.supportDirectory()).state
-        try await TorrentStorage.saveEngineCopy(taskID: taskID, infoHash: infoHash, name: name, directory: directory,
-            original: original, metadataURL: metadataURL, stateDirectory: state)
+        if let created = try await TorrentStorage.saveEngineCopy(taskID: taskID, infoHash: infoHash, name: name, directory: directory,
+            original: original, metadataURL: metadataURL, stateDirectory: state),
+           let index = tasks.firstIndex(where: { $0.id == taskID }) {
+            tasks[index].ownedTorrentCopy = created.path
+            persistTaskHistory()
+        }
     }
 
     func showInFinder(_ task: DownloadTask) {

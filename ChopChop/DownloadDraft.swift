@@ -10,7 +10,14 @@ nonisolated extension AddDownloadDraft {
     }
 }
 
+// Scoped to one editor intent. Dismissing it allows a deliberate new download of the same URL.
+nonisolated enum PendingDownloadCreation: Equatable, Sendable {
+    case lookup(gid: String, lines: [String])
+    case review
+}
+
 nonisolated struct AddDownloadDraft: Equatable, Sendable {
+    var pendingCreation: PendingDownloadCreation?
     var rawInput = ""
     var startPaused = false
     var outputName = ""

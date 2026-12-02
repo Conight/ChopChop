@@ -224,7 +224,7 @@ final class DownloadNotificationTests: XCTestCase {
         try history.save([old, active])
         await coordinator.observe([old, active], previous: [], history: history)
         XCTAssertTrue(delivery.deliveries.isEmpty)
-        XCTAssertTrue(history.hasObservedCompletion("old"))
+        XCTAssertTrue(try history.hasObservedCompletion("old"))
         try history.save([old, completed])
         await coordinator.observe([old, completed], previous: [old, active], history: history)
         await coordinator.observe([old, completed], previous: [old, active], history: history)
@@ -264,7 +264,7 @@ final class DownloadNotificationTests: XCTestCase {
             await coordinator.observe([value], previous: [], history: history)
             XCTAssertTrue(delivery.deliveries.isEmpty, mode)
             XCTAssertEqual(delivery.permissionRequests, 0)
-            XCTAssertTrue(history.hasObservedCompletion(value.id))
+            XCTAssertTrue(try history.hasObservedCompletion(value.id))
             foreground = false
             delivery.authorization = .allowed
             coordinator.setEnabled(true)

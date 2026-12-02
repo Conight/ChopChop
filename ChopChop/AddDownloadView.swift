@@ -245,6 +245,7 @@ struct AddDownloadPanel: View {
     }
 
     private var primaryButtonTitle: String {
+        if case .lookup = store.addDraft.pendingCreation { return String(localized: "Check Submission") }
         if mediaCoordinator.phase == .inspecting { return String(localized: "Inspecting…") }
         if store.addDraft.startPaused && (mediaCoordinator.phase == .ready || store.bitTorrentSelectionSession?.phase == .ready) { return String(localized: "Add Paused") }
         if mediaCoordinator.phase == .ready { return mediaCoordinator.snapshot?.live == "true" ? String(localized: "Start Recording") : String(localized: "Download Selected Tracks") }
@@ -265,6 +266,7 @@ struct AddDownloadPanel: View {
 
     private var primaryButtonDisabled: Bool {
         if isSubmitting || store.isResolvingBitTorrentFiles { return true }
+        if let pending = store.addDraft.pendingCreation { return pending == .review }
         if let session = store.bitTorrentSelectionSession { return session.phase == .loading || (session.phase == .ready && !session.hasSelection) }
         if mediaCoordinator.phase == .ready { return false }
         return !store.addDraft.isSubmittable

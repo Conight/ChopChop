@@ -698,6 +698,20 @@ struct DownloadCanvas: View {
                         }
                         .stateChangeMotion(visibleRows.isEmpty)
                     }
+                    if store.historyPage.pageCount > 1 {
+                        Divider()
+                        HStack {
+                            Text(String(localized: "Saved history · Page \(store.historyPage.index + 1) of \(store.historyPage.pageCount)"))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(String(localized: "Previous Page"), systemImage: "chevron.left") { store.changeHistoryPage(by: -1) }
+                                .disabled(store.historyPage.index == 0)
+                            Button(String(localized: "Next Page"), systemImage: "chevron.right") { store.changeHistoryPage(by: 1) }
+                                .disabled(!store.historyPage.hasNext)
+                        }
+                        .font(.callout).padding(.horizontal, AppLayout.pageInset).padding(.vertical, 8)
+                        .accessibilityIdentifier("download-history-pagination")
+                    }
                 }
             }
         }

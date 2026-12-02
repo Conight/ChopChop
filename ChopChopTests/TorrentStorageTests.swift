@@ -223,7 +223,8 @@ final class TorrentStorageTests: XCTestCase {
         var incoming = task; incoming.torrentDirectory = nil
         let merged = try XCTUnwrap(DownloadHistoryStore.merge([incoming], existing: [saved], hidden: []).first)
         XCTAssertEqual(merged.torrentDirectory, folder.path)
-        XCTAssertEqual(DownloadTaskFileTrash.plan(for: merged).primaryTargets, [folder])
+        XCTAssertEqual(DownloadTaskFileTrash.plan(for: merged).primaryTargets.map(\.path), [file.path])
+        XCTAssertTrue(DownloadTaskFileTrash.plan(for: merged).emptyDirectories.contains { $0.path == folder.path })
         var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(task)) as? [String: Any])
         old.removeValue(forKey: "torrentDirectory")
         XCTAssertNil(try JSONDecoder().decode(DownloadTask.self, from: JSONSerialization.data(withJSONObject: old)).torrentDirectory)

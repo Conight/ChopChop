@@ -1425,7 +1425,7 @@ final class ChopChopTests: XCTestCase {
         XCTAssertEqual(plan.companionTargets.map(\.path), [file.path + ".aria2"])
     }
 
-    func testTaskFileTrashPlansTorrentFolderOnce() throws {
+    func testTorrentTrashPlansOnlyReportedFilesAndPrunesEmptyFolders() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
             .standardizedFileURL
@@ -1445,13 +1445,17 @@ final class ChopChopTests: XCTestCase {
             infoHash: "abcdef123456"
         )
 
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let unrelated = folder.appendingPathComponent("notes.txt")
+        try Data("keep".utf8).write(to: unrelated)
         let plan = DownloadTaskFileTrash.plan(for: task)
-
-        XCTAssertEqual(plan.primaryTargets.map(\.path), [folder.path])
-        XCTAssertEqual(
-            plan.companionTargets.map(\.path),
-            [folder.path + ".aria2", directory.appendingPathComponent("abcdef123456.aria2").path]
-        )
+        XCTAssertEqual(plan.primaryTargets.map(\.path), [firstFile.path, secondFile.path])
+        XCTAssertEqual(plan.emptyDirectories.map(\.path), [folder.path])
+        try DownloadTaskFileTrash.moveTaskFilesToTrash(task)
+        XCTAssertEqual(try Data(contentsOf: unrelated), Data("keep".utf8))
+        try FileManager.default.removeItem(at: unrelated)
+        try DownloadTaskFileTrash.moveTaskFilesToTrash(task)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
     }
 
     func testTaskFileTrashRefusesToGuessWhenAria2ReportsNoFiles() {
@@ -3465,7 +3469,7 @@ final class ChopChopTests: XCTestCase {
         await store.cancelBitTorrentFileSelection() // Sheet onDisappear during shutdown.
 
         XCTAssertEqual(methods.value(), ["aria2.forcePause", "aria2.saveSession"])
-        XCTAssertEqual(try settings.makeHistoryStore().load().map(\.id), [pending.id])
+        XCTAssertEqual(try settings.makeHistoryStore().loadPage().tasks.map(\.id), [pending.id])
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
         XCTAssertEqual(controller.stopCallCount, 1)
     }
@@ -3621,7 +3625,7 @@ final class ChopChopTests: XCTestCase {
         let observer = store.userAlerts.sink { alerts.append($0) }
         _ = await store.refreshTasks()
         XCTAssertNotNil(store.connectionIssue)
-        XCTAssertEqual(try settings.makeHistoryStore().load().first?.torrentFileIssue, .missing)
+        XCTAssertEqual(try settings.makeHistoryStore().loadPage().tasks.first?.torrentFileIssue, .missing)
         reject.set(false)
         _ = await store.refreshTasks()
         XCTAssertNil(store.connectionIssue)
@@ -3678,9 +3682,9 @@ final class ChopChopTests: XCTestCase {
                 XCTAssertTrue(alerts.isEmpty)
                 XCTAssertNil(store.batchOperationIssue)
                 let history = try settings.makeHistoryStore()
-                XCTAssertTrue(try history.load().isEmpty)
-                XCTAssertTrue(history.deletedIDs.contains(task.id))
-                XCTAssertTrue(DownloadHistoryStore.merge([task], existing: [], hidden: history.deletedIDs).isEmpty)
+                XCTAssertTrue(try history.loadPage().tasks.isEmpty)
+                XCTAssertTrue(try history.deletedIDs.contains(task.id))
+                XCTAssertTrue(DownloadHistoryStore.merge([task], existing: [], hidden: try history.deletedIDs).isEmpty)
                 if online { XCTAssertTrue(calls.value().contains("aria2.forceRemove")) }
                 else { XCTAssertTrue(calls.value().isEmpty) }
                 _ = observer
@@ -3736,7 +3740,7 @@ final class ChopChopTests: XCTestCase {
         XCTAssertEqual(calls.value().filter { $0 == "aria2.forcePause" }.count, 1)
         XCTAssertTrue(calls.value().contains("aria2.saveSession"))
         XCTAssertTrue(alerts.isEmpty, "Polling errors belong inline, not in modal alerts")
-        XCTAssertEqual(try settings.makeHistoryStore().load().first?.torrentFileIssue, .missing)
+        XCTAssertEqual(try settings.makeHistoryStore().loadPage().tasks.first?.torrentFileIssue, .missing)
         let restoredStore = DownloadStore(settingsStore: settings, engineController: MockEngineController(client: client, isRunning: false))
         XCTAssertEqual(restoredStore.tasks.first?.torrentFileIssue, .missing)
 
@@ -4779,6 +4783,44 @@ final class ChopChopTests: XCTestCase {
     }
 
     @MainActor
+    func testHistoryNavigationDuringPollRetainsCurrentQueryAndOneArchivePage() async throws {
+        let started = LockedBox(false)
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let client = try makeRPCClient { request in
+            if try Self.captureRPCMethod(from: request) == "aria2.tellActive" {
+                started.set(true)
+                _ = gate.wait(timeout: .now() + 3)
+                return try Self.rpcHTTPResponse(for: request, body: #"{"result":[{"gid":"current-engine-task","status":"active"}]}"#)
+            }
+            return try Self.responseForStoreMutationPoll(method: Self.captureRPCMethod(from: request), request: request)
+        }
+        let settings = try PersistentSettingsStore(inMemory: true)
+        let records = (0..<130).map { index in
+            var task = makeTask(id: "archive-\(index)", status: .completed)
+            task.name = index == 0 ? "Needle record" : "Other record \(index)"
+            task.addedAt = Date(timeIntervalSince1970: Double(index))
+            return task
+        }
+        try settings.makeHistoryStore().save(records)
+        let store = DownloadStore(settingsStore: settings, engineController: MockEngineController(client: client))
+        defer { store.shutdown() }
+        XCTAssertEqual(store.tasks.count, 100)
+        let refresh = Task { await store.refreshTasks() }
+        let didStart = await waitForMainActorCondition(timeout: 2) { started.value() }
+        XCTAssertTrue(didStart)
+        store.changeHistoryPage(by: 1)
+        store.searchQuery = "Needle"
+        gate.signal()
+        let error = await refresh.value
+        XCTAssertNil(error)
+        XCTAssertEqual(store.visibleTasks.map(\.id), ["archive-0"])
+        XCTAssertEqual(Set(store.tasks.map(\.id)), ["archive-0", "current-engine-task"])
+        XCTAssertEqual(store.count(for: .all), 131)
+        XCTAssertEqual(store.historyPage.index, 0)
+    }
+
+    @MainActor
     func testHistorySurvivesEnginePurgingAndOfflineClearingCannotResurrectResults() async throws {
         let pollHasResult = LockedBox(true)
         let removed = LockedBox<[String]>([])
@@ -4902,7 +4944,7 @@ final class ChopChopTests: XCTestCase {
         _ = await store.refreshTasks()
         XCTAssertEqual(store.tasks.first?.status, .completed)
         XCTAssertEqual(store.tasks.first?.isAvailableInEngine, false)
-        XCTAssertEqual(try settings.makeHistoryStore().load().first?.status, .completed)
+        XCTAssertEqual(try settings.makeHistoryStore().loadPage().tasks.first?.status, .completed)
         XCTAssertTrue(calls.value().contains("aria2.removeDownloadResult"))
         XCTAssertEqual(calls.value().last, "aria2.saveSession")
     }
@@ -4928,7 +4970,7 @@ final class ChopChopTests: XCTestCase {
         let finished = await store.submitDraft()
         XCTAssertFalse(finished)
         XCTAssertEqual(store.addDraft.resourceLines, ["https://example.com/two"])
-        XCTAssertEqual(try settings.makeHistoryStore().load().map(\.id), ["accepted"])
+        XCTAssertEqual(try settings.makeHistoryStore().loadPage().tasks.map(\.id), ["accepted"])
         XCTAssertEqual(store.tasks.first?.addedAtIsFirstSeen, false)
         XCTAssertTrue(calls.value().contains("aria2.saveSession"))
     }
@@ -5660,6 +5702,73 @@ final class ChopChopTests: XCTestCase {
     private static func captureRPCMethod(from request: URLRequest) throws -> String {
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: try requestBodyData(from: request)) as? [String: Any])
         return try XCTUnwrap(payload["method"] as? String)
+    }
+
+    @MainActor
+    func testManualRetryReconcilesLostReplyWithoutAnotherCreate() async throws {
+        let calls = LockedBox<[String]>([])
+        let reserved = LockedBox("")
+        let client = try makeRPCClient { request in
+            let data = try Self.requestBodyData(from: request)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let method = try XCTUnwrap(object["method"] as? String)
+            calls.withValue { $0.append(method) }
+            let params = try XCTUnwrap(object["params"] as? [Any])
+            if method == "aria2.addUri" {
+                reserved.set(try XCTUnwrap((params.last as? [String: String])?["gid"]))
+                throw URLError(.timedOut)
+            }
+            if method == "aria2.tellStatus" {
+                XCTAssertEqual(params[1] as? String, reserved.value())
+                return try Self.rpcHTTPResponse(for: request, body: #"{"result":{"gid":"\#(reserved.value())","status":"complete"}}"#)
+            }
+            return try Self.responseForStoreMutationPoll(method: method, request: request)
+        }
+        let store = try makeInjectedStore(engineController: MockEngineController(client: client))
+        defer { store.shutdown() }
+        store.addDraft.rawInput = "https://example.com/a.bin"
+        let first = await store.submitDraft()
+        let retry = await store.submitDraft()
+        XCTAssertFalse(first)
+        XCTAssertTrue(retry)
+        XCTAssertEqual(reserved.value().count, 16)
+        XCTAssertEqual(calls.value().filter { $0 == "aria2.addUri" }.count, 1)
+        XCTAssertEqual(store.selectedTaskID, reserved.value())
+    }
+
+    @MainActor
+    func testTrashProtectsFileOwnedByTaskOnAnotherArchivePage() async throws {
+        let settings = try PersistentSettingsStore(inMemory: true)
+        let history = try settings.makeHistoryStore()
+        let path = "/fixture/shared.bin"
+        let shared = DownloadFile(path: path, length: 10, completedLength: 10, isSelected: true)
+        let owned = DownloadFile(path: "/fixture/only-mine", length: 10, completedLength: 10, isSelected: true)
+        var archived = makeTask(id: "other", status: .completed, files: [shared])
+        archived.addedAt = .distantPast
+        var rows = (0..<101).map { makeTask(id: "archived-\($0)", status: .completed) }
+        rows.append(archived)
+        try history.save(rows)
+        let store = DownloadStore(settingsStore: settings)
+        defer { store.shutdown() }
+        XCTAssertFalse(store.tasks.contains { $0.id == archived.id })
+        let deleting = makeTask(id: "mine", status: .completed, files: [shared, owned])
+        let fm = FileSafetyTestManager()
+        fm.existing = [path, path + ".aria2", owned.path]
+        try await store.trashFilesAfterRemoval(deleting, engineTaskRemoved: true, fileManager: fm)
+        XCTAssertEqual(fm.trashed, [owned.path])
+        XCTAssertTrue(fm.existing.contains(path + ".aria2"))
+    }
+
+    @MainActor
+    func testProgressPollConsumesAnExitWithoutSocketNotification() async throws {
+        let client = try makeRPCClient { _ in throw URLError(.notConnectedToInternet) }
+        let engine = MockEngineController(client: client, isRunning: false, terminationStatus: 17)
+        let store = try makeInjectedStore(engineController: engine)
+        defer { store.shutdown() }
+        store.runtime = EngineRuntimeSnapshot(phase: .running(pid: 123))
+        let failure = await store.refreshTransferProgress()
+        XCTAssertNotNil(failure)
+        guard case .failed = store.runtime.phase else { return XCTFail("Exited engine still reported as running") }
     }
 
     private func errorDescription(_ error: RPCError) -> String {
